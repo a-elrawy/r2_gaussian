@@ -3,7 +3,7 @@ build/
 *.egg-info
 .vscode/
 data/
-output
+output*
 *.zip
 TIGRE*
 volume_processed/
@@ -11,3 +11,5 @@ volume_raw
 FIPS_raw
 FIPS_processed
 other_scripts
+.env
+paper/
