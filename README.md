@@ -285,6 +285,18 @@ Limit that decides if points should be densified based on position gradient, `0.
   
 Densify Gaussians with 3D size larger than this threshold (expressed as a percentage of the volume size). `0.1` by default.
   
+##### --use_error_densification
+
+Enable opacity/density-gradient driven densification (uses accumulated gradients on Gaussian density instead of view-space position). `False` by default.
+
+##### --error_densify_threshold
+
+Threshold for the opacity/density-gradient based densification trigger. `1e-4` by default.
+
+##### --prune_from_iter
+
+Start pruning after this iteration. Allows conservative pruning schedules when using aggressive densification. `0` by default (prune immediately).
+
 ##### --max_screen_size
   
 Prune Gaussians with 2D screen size larger than this threshold. `None` by default.

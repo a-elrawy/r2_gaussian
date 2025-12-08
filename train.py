@@ -152,20 +152,26 @@ def training(
                 gaussians.max_radii2D[visibility_filter], radii[visibility_filter]
             )
             gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter)
+            gaussians.update_densification_error(gaussians._density.grad)
             if iteration < opt.densify_until_iter:
                 if (
                     iteration > opt.densify_from_iter
                     and iteration % opt.densification_interval == 0
                 ):
                     gaussians.densify_and_prune(
-                        opt.densify_grad_threshold,
-                        opt.density_min_threshold,
-                        opt.max_screen_size,
-                        max_scale,
-                        opt.max_num_gaussians,
-                        densify_scale_threshold,
-                        bbox,
+                        max_grad=opt.densify_grad_threshold,
+                        min_density=opt.density_min_threshold,
+                        max_screen_size=opt.max_screen_size,
+                        max_scale=max_scale,
+                        max_num_gaussians=opt.max_num_gaussians,
+                        densify_scale_threshold=densify_scale_threshold,
+                        bbox=bbox,
+                        iteration=iteration,
+                        prune_from_iter=opt.prune_from_iter,
+                        use_error_densification=opt.use_error_densification,
+                        error_densify_threshold=opt.error_densify_threshold,
                     )
+                    gaussians.reset_densification_error()
             if gaussians.get_density.shape[0] == 0:
                 raise ValueError(
                     "No Gaussian left. Change adaptive control hyperparameters!"

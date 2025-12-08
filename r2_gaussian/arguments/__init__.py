@@ -66,6 +66,9 @@ class OptimizationParams(ParamGroup):
         self.densify_until_iter = 15000
         self.densify_grad_threshold = 5.0e-5
         self.densify_scale_threshold = 0.1  # percent of volume size
+        self.prune_from_iter = 0
+        self.use_error_densification = False
+        self.error_densify_threshold = 1.0e-4
         self.max_screen_size = None
         self.max_scale = None  # percent of volume size
         self.max_num_gaussians = 500_000

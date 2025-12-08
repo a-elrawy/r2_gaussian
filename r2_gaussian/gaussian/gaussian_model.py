@@ -70,6 +70,7 @@ class GaussianModel:
         self._density = torch.empty(0)  # density
         self.max_radii2D = torch.empty(0)
         self.xyz_gradient_accum = torch.empty(0)
+        self._densification_error_accum = torch.empty(0)
         self.denom = torch.empty(0)
         self.optimizer = None
         self.spatial_lr_scale = 0
@@ -84,6 +85,7 @@ class GaussianModel:
             self._density,
             self.max_radii2D,
             self.xyz_gradient_accum,
+            self._densification_error_accum,
             self.denom,
             self.optimizer.state_dict(),
             self.spatial_lr_scale,
@@ -91,20 +93,42 @@ class GaussianModel:
         )
 
     def restore(self, model_args, training_args):
-        (
-            self._xyz,
-            self._scaling,
-            self._rotation,
-            self._density,
-            self.max_radii2D,
-            xyz_gradient_accum,
-            denom,
-            opt_dict,
-            self.spatial_lr_scale,
-            self.scale_bound,
-        ) = model_args
+        if len(model_args) == 10:
+            (
+                self._xyz,
+                self._scaling,
+                self._rotation,
+                self._density,
+                self.max_radii2D,
+                xyz_gradient_accum,
+                denom,
+                opt_dict,
+                self.spatial_lr_scale,
+                self.scale_bound,
+            ) = model_args
+            densification_error_accum = torch.zeros_like(xyz_gradient_accum)
+        else:
+            (
+                self._xyz,
+                self._scaling,
+                self._rotation,
+                self._density,
+                self.max_radii2D,
+                xyz_gradient_accum,
+                densification_error_accum,
+                denom,
+                opt_dict,
+                self.spatial_lr_scale,
+                self.scale_bound,
+            ) = model_args
+            if (
+                densification_error_accum is None
+                or densification_error_accum.numel() == 0
+            ):
+                densification_error_accum = torch.zeros_like(xyz_gradient_accum)
         self.training_setup(training_args)
         self.xyz_gradient_accum = xyz_gradient_accum
+        self._densification_error_accum = densification_error_accum
         self.denom = denom
         self.optimizer.load_state_dict(opt_dict)
         self.setup_functions()  # Reset activation functions
@@ -187,6 +211,9 @@ class GaussianModel:
 
     def training_setup(self, training_args):
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
+        self._densification_error_accum = torch.zeros(
+            (self.get_xyz.shape[0], 1), device="cuda"
+        )
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
 
         l = [
@@ -364,6 +391,9 @@ class GaussianModel:
         self._rotation = optimizable_tensors["rotation"]
 
         self.xyz_gradient_accum = self.xyz_gradient_accum[valid_points_mask]
+        self._densification_error_accum = self._densification_error_accum[
+            valid_points_mask
+        ]
 
         self.denom = self.denom[valid_points_mask]
         self.max_radii2D = self.max_radii2D[valid_points_mask]
@@ -424,15 +454,20 @@ class GaussianModel:
         self._rotation = optimizable_tensors["rotation"]
 
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
+        self._densification_error_accum = torch.zeros(
+            (self.get_xyz.shape[0], 1), device="cuda"
+        )
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.max_radii2D = torch.cat([self.max_radii2D, new_max_radii2D], dim=-1)
 
-    def densify_and_split(self, grads, grad_threshold, densify_scale_threshold, N=2):
+    def densify_and_split(
+        self, densification_metric, threshold, densify_scale_threshold, N=2
+    ):
         n_init_points = self.get_xyz.shape[0]
         # Extract points that satisfy the gradient condition
         padded_grad = torch.zeros((n_init_points), device="cuda")
-        padded_grad[: grads.shape[0]] = grads.squeeze()
-        selected_pts_mask = torch.where(padded_grad >= grad_threshold, True, False)
+        padded_grad[: densification_metric.shape[0]] = densification_metric.squeeze()
+        selected_pts_mask = torch.where(padded_grad >= threshold, True, False)
         selected_pts_mask = torch.logical_and(
             selected_pts_mask,
             torch.max(self.get_scaling, dim=1).values > densify_scale_threshold,
@@ -471,10 +506,10 @@ class GaussianModel:
         )
         self.prune_points(prune_filter)
 
-    def densify_and_clone(self, grads, grad_threshold, densify_scale_threshold):
+    def densify_and_clone(self, densification_metric, threshold, densify_scale_threshold):
         # Extract points that satisfy the gradient condition
         selected_pts_mask = torch.where(
-            torch.norm(grads, dim=-1) >= grad_threshold, True, False
+            torch.norm(densification_metric, dim=-1) >= threshold, True, False
         )
         selected_pts_mask = torch.logical_and(
             selected_pts_mask,
@@ -509,20 +544,48 @@ class GaussianModel:
         max_num_gaussians,
         densify_scale_threshold,
         bbox=None,
+        iteration=0,
+        prune_from_iter=0,
+        use_error_densification=False,
+        error_densify_threshold=None,
     ):
         grads = self.xyz_gradient_accum / self.denom
         grads[grads.isnan()] = 0.0
+
+        if use_error_densification and error_densify_threshold is not None:
+            densification_metric = self._densification_error_accum
+            densify_threshold = error_densify_threshold
+        else:
+            densification_metric = grads
+            densify_threshold = max_grad
 
         # Densify Gaussians if Gaussians are fewer than threshold
         if densify_scale_threshold:
             if not max_num_gaussians or (
                 max_num_gaussians and grads.shape[0] < max_num_gaussians
             ):
-                self.densify_and_clone(grads, max_grad, densify_scale_threshold)
-                self.densify_and_split(grads, max_grad, densify_scale_threshold)
+                self.densify_and_clone(
+                    densification_metric, densify_threshold, densify_scale_threshold
+                )
+                self.densify_and_split(
+                    densification_metric, densify_threshold, densify_scale_threshold
+                )
+
+        prune_budget_mask = torch.zeros(
+            (self.get_density.shape[0]), device="cuda", dtype=torch.bool
+        )
+        if max_num_gaussians and self.get_xyz.shape[0] > max_num_gaussians:
+            num_prune = self.get_xyz.shape[0] - max_num_gaussians
+            density_values = self.get_density.squeeze()
+            prune_threshold_budget = torch.kthvalue(density_values, num_prune).values
+            prune_budget_mask = density_values < prune_threshold_budget
 
         # Prune gaussians with too small density
-        prune_mask = (self.get_density < min_density).squeeze()
+        prune_mask = prune_budget_mask
+        if iteration >= prune_from_iter:
+            prune_mask = torch.logical_or(
+                prune_mask, (self.get_density < min_density).squeeze()
+            )
         # Prune gaussians outside the bbox
         if bbox is not None:
             xyz = self.get_xyz
@@ -554,3 +617,22 @@ class GaussianModel:
             viewspace_point_tensor.grad[update_filter, :2], dim=-1, keepdim=True
         )
         self.denom[update_filter] += 1
+
+    def update_densification_error(self, grads):
+        """
+        Track opacity/density gradients to drive error-based densification.
+        """
+        if grads is None:
+            return
+        if self._densification_error_accum.shape[0] != grads.shape[0]:
+            self._densification_error_accum = torch.zeros(
+                (grads.shape[0], 1), device=grads.device
+            )
+        self._densification_error_accum = torch.max(
+            self._densification_error_accum, torch.abs(grads)
+        )
+
+    def reset_densification_error(self):
+        self._densification_error_accum = torch.zeros(
+            (self.get_xyz.shape[0], 1), device="cuda"
+        )
