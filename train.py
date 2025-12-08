@@ -243,6 +243,10 @@ def training_report(
         tb_writer.add_scalar(
             "train/total_points", scene.gaussians.get_xyz.shape[0], iteration
         )
+    # Persist number of Gaussians for quick comparison across runs
+    points_log_path = osp.join(scene.model_path, "total_points.txt")
+    with open(points_log_path, "a") as f:
+        f.write(f"{iteration} {scene.gaussians.get_xyz.shape[0]}\n")
 
     if iteration in testing_iterations:
         # Evaluate 2D rendering performance
