@@ -71,6 +71,7 @@ class GaussianModel:
         self.max_radii2D = torch.empty(0)
         self.xyz_gradient_accum = torch.empty(0)
         self._densification_error_accum = torch.empty(0)
+        self._densification_error_ema = torch.empty(0)
         self.denom = torch.empty(0)
         self.optimizer = None
         self.spatial_lr_scale = 0
@@ -86,6 +87,7 @@ class GaussianModel:
             self.max_radii2D,
             self.xyz_gradient_accum,
             self._densification_error_accum,
+            self._densification_error_ema,
             self.denom,
             self.optimizer.state_dict(),
             self.spatial_lr_scale,
@@ -116,6 +118,7 @@ class GaussianModel:
                 self.max_radii2D,
                 xyz_gradient_accum,
                 densification_error_accum,
+                densification_error_ema,
                 denom,
                 opt_dict,
                 self.spatial_lr_scale,
@@ -126,9 +129,19 @@ class GaussianModel:
                 or densification_error_accum.numel() == 0
             ):
                 densification_error_accum = torch.zeros_like(xyz_gradient_accum)
+            if (
+                densification_error_ema is None
+                or densification_error_ema.numel() == 0
+            ):
+                densification_error_ema = torch.zeros_like(xyz_gradient_accum)
         self.training_setup(training_args)
         self.xyz_gradient_accum = xyz_gradient_accum
         self._densification_error_accum = densification_error_accum
+        self._densification_error_ema = (
+            densification_error_ema
+            if "densification_error_ema" in locals()
+            else torch.zeros_like(densification_error_accum)
+        )
         self.denom = denom
         self.optimizer.load_state_dict(opt_dict)
         self.setup_functions()  # Reset activation functions
@@ -394,6 +407,7 @@ class GaussianModel:
         self._densification_error_accum = self._densification_error_accum[
             valid_points_mask
         ]
+        self._densification_error_ema = self._densification_error_ema[valid_points_mask]
 
         self.denom = self.denom[valid_points_mask]
         self.max_radii2D = self.max_radii2D[valid_points_mask]
@@ -455,6 +469,9 @@ class GaussianModel:
 
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self._densification_error_accum = torch.zeros(
+            (self.get_xyz.shape[0], 1), device="cuda"
+        )
+        self._densification_error_ema = torch.zeros(
             (self.get_xyz.shape[0], 1), device="cuda"
         )
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
@@ -548,15 +565,44 @@ class GaussianModel:
         prune_from_iter=0,
         use_error_densification=False,
         error_densify_threshold=None,
+        use_hybrid_densification=False,
+        hybrid_alpha=None,
+        hybrid_error_threshold=None,
+        error_ema_decay=0.9,
+        use_contribution_prune=False,
+        contribution_count_thresh=0.0,
+        contribution_density_denom_thresh=0.0,
     ):
         grads = self.xyz_gradient_accum / self.denom
         grads[grads.isnan()] = 0.0
+        grads_norm = torch.norm(grads, dim=-1, keepdim=True)
+        # EMA-smooth the opacity/density gradients
+        if self._densification_error_ema.shape[0] != self._densification_error_accum.shape[0]:
+            self._densification_error_ema = torch.zeros_like(self._densification_error_accum)
+        self._densification_error_ema = error_ema_decay * self._densification_error_ema + (
+            1 - error_ema_decay
+        ) * torch.abs(self._densification_error_accum)
+        error_metric = self._densification_error_ema
 
         if use_error_densification and error_densify_threshold is not None:
-            densification_metric = self._densification_error_accum
+            densification_metric = error_metric
             densify_threshold = error_densify_threshold
+        elif use_hybrid_densification and hybrid_alpha is not None:
+            # Blend positional and opacity/density gradients
+            error_metric = torch.abs(error_metric)
+            if error_metric.shape[0] != grads_norm.shape[0]:
+                # Fallback if shapes ever mismatch
+                error_metric = torch.zeros_like(grads_norm)
+            densification_metric = hybrid_alpha * grads_norm + (1 - hybrid_alpha) * error_metric
+            base_error_thresh = (
+                hybrid_error_threshold
+                if hybrid_error_threshold is not None
+                else error_densify_threshold
+            )
+            base_error_thresh = base_error_thresh if base_error_thresh is not None else max_grad
+            densify_threshold = hybrid_alpha * max_grad + (1 - hybrid_alpha) * base_error_thresh
         else:
-            densification_metric = grads
+            densification_metric = grads_norm
             densify_threshold = max_grad
 
         # Densify Gaussians if Gaussians are fewer than threshold
@@ -586,6 +632,13 @@ class GaussianModel:
             prune_mask = torch.logical_or(
                 prune_mask, (self.get_density < min_density).squeeze()
             )
+            if use_contribution_prune and contribution_count_thresh > 0:
+                low_count = (self.denom.squeeze() < contribution_count_thresh)
+                prune_mask = torch.logical_or(prune_mask, low_count)
+            if use_contribution_prune and contribution_density_denom_thresh > 0:
+                contrib = self.get_density.squeeze() * self.denom.squeeze()
+                low_contrib = contrib < contribution_density_denom_thresh
+                prune_mask = torch.logical_or(prune_mask, low_contrib)
         # Prune gaussians outside the bbox
         if bbox is not None:
             xyz = self.get_xyz
@@ -606,6 +659,21 @@ class GaussianModel:
         if max_scale:
             big_points_ws = self.get_scaling.max(dim=1).values > max_scale
             prune_mask = torch.logical_or(prune_mask, big_points_ws)
+
+        # Safety guard: never prune all points
+        n_points = prune_mask.numel()
+        if prune_mask.sum() >= n_points:
+            prune_mask = torch.zeros_like(prune_mask)
+        else:
+            # Keep at least a small fraction/absolute minimum if prune is too aggressive
+            min_keep = max(int(0.05 * n_points), 1000)
+            if prune_mask.sum() > n_points - min_keep:
+                # Prune only the lowest-density points to meet the keep budget
+                density_values = self.get_density.squeeze()
+                num_prune = n_points - min_keep
+                prune_threshold_keep = torch.kthvalue(density_values, num_prune).values
+                prune_mask = density_values < prune_threshold_keep
+
         self.prune_points(prune_mask)
 
         torch.cuda.empty_cache()

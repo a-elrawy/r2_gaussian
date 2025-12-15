@@ -154,13 +154,49 @@ def training(
             gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter)
             gaussians.update_densification_error(gaussians._density.grad)
             if iteration < opt.densify_until_iter:
+                def _lerp(v0, v1, t0, t1, t):
+                    if v1 is None or t1 <= t0:
+                        return v0
+                    t_clamped = max(min(t, t1), t0)
+                    ratio = (t_clamped - t0) / (t1 - t0)
+                    return v0 * (1 - ratio) + v1 * ratio
+
+                # Schedule thresholds and hybrid alpha
+                grad_thresh_now = _lerp(
+                    opt.densify_grad_threshold,
+                    opt.densify_grad_threshold_end,
+                    opt.densify_from_iter,
+                    opt.densify_until_iter,
+                    iteration,
+                )
+                err_thresh_now = _lerp(
+                    opt.error_densify_threshold,
+                    opt.error_densify_threshold_end,
+                    opt.densify_from_iter,
+                    opt.densify_until_iter,
+                    iteration,
+                )
+                hybrid_alpha_now = _lerp(
+                    opt.hybrid_alpha_start,
+                    opt.hybrid_alpha_end,
+                    opt.hybrid_alpha_from_iter,
+                    opt.hybrid_alpha_until_iter,
+                    iteration,
+                )
+                density_min_now = opt.density_min_threshold
+                if (
+                    opt.density_min_threshold_late is not None
+                    and opt.density_min_threshold_late_iter is not None
+                    and iteration >= opt.density_min_threshold_late_iter
+                ):
+                    density_min_now = opt.density_min_threshold_late
                 if (
                     iteration > opt.densify_from_iter
                     and iteration % opt.densification_interval == 0
                 ):
                     gaussians.densify_and_prune(
-                        max_grad=opt.densify_grad_threshold,
-                        min_density=opt.density_min_threshold,
+                        max_grad=grad_thresh_now,
+                        min_density=density_min_now,
                         max_screen_size=opt.max_screen_size,
                         max_scale=max_scale,
                         max_num_gaussians=opt.max_num_gaussians,
@@ -169,7 +205,14 @@ def training(
                         iteration=iteration,
                         prune_from_iter=opt.prune_from_iter,
                         use_error_densification=opt.use_error_densification,
-                        error_densify_threshold=opt.error_densify_threshold,
+                        error_densify_threshold=err_thresh_now,
+                        use_hybrid_densification=opt.use_hybrid_densification,
+                        hybrid_alpha=hybrid_alpha_now,
+                        hybrid_error_threshold=err_thresh_now,
+                        error_ema_decay=opt.error_ema_decay,
+                        use_contribution_prune=opt.use_contribution_prune,
+                        contribution_count_thresh=opt.contribution_count_thresh,
+                        contribution_density_denom_thresh=opt.contribution_density_denom_thresh,
                     )
                     gaussians.reset_densification_error()
             if gaussians.get_density.shape[0] == 0:

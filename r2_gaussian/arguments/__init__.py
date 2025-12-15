@@ -69,8 +69,24 @@ class OptimizationParams(ParamGroup):
         self.prune_from_iter = 0
         self.use_error_densification = False
         self.error_densify_threshold = 1.0e-4
-        self.max_screen_size = None
-        self.max_scale = None  # percent of volume size
+        self.use_hybrid_densification = False
+        self.hybrid_alpha_start = 0.5
+        self.hybrid_alpha_end = 0.2
+        self.hybrid_alpha_from_iter = 0
+        self.hybrid_alpha_until_iter = 5000
+        # End-of-schedule thresholds (set to same as start by default to avoid argparse None-type issues)
+        self.densify_grad_threshold_end = 5.0e-5
+        self.error_densify_threshold_end = 1.0e-4
+        # Optional mid/late pruning bump
+        self.density_min_threshold_late = 0.00001
+        self.density_min_threshold_late_iter = 0
+        self.max_screen_size = 0.0
+        self.max_scale = 0.0  # percent of volume size
+        # Error smoothing and contribution pruning
+        self.error_ema_decay = 0.9
+        self.use_contribution_prune = False
+        self.contribution_count_thresh = 0.0
+        self.contribution_density_denom_thresh = 0.0
         self.max_num_gaussians = 500_000
         super().__init__(parser, "Optimization Parameters")
 
