@@ -569,6 +569,7 @@ class GaussianModel:
         hybrid_alpha=None,
         hybrid_error_threshold=None,
         error_ema_decay=0.9,
+        prefer_error_densification=False,
         use_contribution_prune=False,
         contribution_count_thresh=0.0,
         contribution_density_denom_thresh=0.0,
@@ -576,15 +577,28 @@ class GaussianModel:
         grads = self.xyz_gradient_accum / self.denom
         grads[grads.isnan()] = 0.0
         grads_norm = torch.norm(grads, dim=-1, keepdim=True)
-        # EMA-smooth the opacity/density gradients
-        if self._densification_error_ema.shape[0] != self._densification_error_accum.shape[0]:
-            self._densification_error_ema = torch.zeros_like(self._densification_error_accum)
-        self._densification_error_ema = error_ema_decay * self._densification_error_ema + (
-            1 - error_ema_decay
-        ) * torch.abs(self._densification_error_accum)
-        error_metric = self._densification_error_ema
+        # Track an opacity/density-based "error metric" for densification.
+        # - If error_ema_decay < 1: use EMA-smoothed error.
+        # - If error_ema_decay >= 1: treat as "EMA off" and use the raw accumulated error.
+        if error_ema_decay is not None and error_ema_decay >= 1.0:
+            error_metric = torch.abs(self._densification_error_accum)
+        else:
+            if self._densification_error_ema.shape[0] != self._densification_error_accum.shape[0]:
+                self._densification_error_ema = torch.zeros_like(self._densification_error_accum)
+            decay = 0.9 if error_ema_decay is None else float(error_ema_decay)
+            self._densification_error_ema = decay * self._densification_error_ema + (
+                1 - decay
+            ) * torch.abs(self._densification_error_accum)
+            error_metric = self._densification_error_ema
 
-        if use_error_densification and error_densify_threshold is not None:
+        # Choose densification mode.
+        # Default: hybrid takes precedence if enabled.
+        # Legacy option: if both are enabled, prefer error-densify.
+        if (
+            prefer_error_densification
+            and use_error_densification
+            and error_densify_threshold is not None
+        ):
             densification_metric = error_metric
             densify_threshold = error_densify_threshold
         elif use_hybrid_densification and hybrid_alpha is not None:
@@ -601,6 +615,9 @@ class GaussianModel:
             )
             base_error_thresh = base_error_thresh if base_error_thresh is not None else max_grad
             densify_threshold = hybrid_alpha * max_grad + (1 - hybrid_alpha) * base_error_thresh
+        elif use_error_densification and error_densify_threshold is not None:
+            densification_metric = error_metric
+            densify_threshold = error_densify_threshold
         else:
             densification_metric = grads_norm
             densify_threshold = max_grad

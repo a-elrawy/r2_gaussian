@@ -70,6 +70,9 @@ class OptimizationParams(ParamGroup):
         self.use_error_densification = False
         self.error_densify_threshold = 1.0e-4
         self.use_hybrid_densification = False
+        # If > 0, automatically disables error/hybrid (opacity-driven) densification after this iteration.
+        # This enables a simple two-phase schedule: opacity-driven growth early, then positional-only ADC later.
+        self.opacity_densification_until_iter = 0
         self.hybrid_alpha_start = 0.5
         self.hybrid_alpha_end = 0.2
         self.hybrid_alpha_from_iter = 0
@@ -84,6 +87,9 @@ class OptimizationParams(ParamGroup):
         self.max_scale = 0.0  # percent of volume size
         # Error smoothing and contribution pruning
         self.error_ema_decay = 0.9
+        # If True, and both error-densify and hybrid are enabled, prefer the legacy behavior:
+        # choose error-densify (opacity-only) over hybrid (positional+opacity).
+        self.prefer_error_densification = False
         self.use_contribution_prune = False
         self.contribution_count_thresh = 0.0
         self.contribution_density_denom_thresh = 0.0

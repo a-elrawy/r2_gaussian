@@ -54,7 +54,7 @@ We notice that there might be some installation issues with Conda. You can alter
 
 ```sh
 git clone https://github.com/Ruyi-Zha/r2_gaussian.git --recursive
-conda create -n r2_gaussian python=3.9 -y
+conda create -n r2_gaussian python=3.10 -y
 conda activate r2_gaussian
 
 pip install torch==2.1.2+cu118 torchvision==0.16.2+cu118 --extra-index-url https://download.pytorch.org/whl/cu118
@@ -65,6 +65,14 @@ pip install -e r2_gaussian/submodules/xray-gaussian-rasterization-voxelization
 wget https://github.com/CERN/TIGRE/archive/refs/tags/v2.3.zip
 unzip v2.3.zip
 pip install TIGRE-2.3/Python --no-build-isolation
+```
+
+If you are constrained to **Python 3.9** (common on some HPC module stacks), `torch==2.1.*` may fail due to a missing compatible `triton==2.1.*` wheel. In that case, either:
+- use the conda `environment.yml` route above, or
+- use an older PyTorch build compatible with Py3.9 (example):
+
+```sh
+pip install torch==2.0.1+cu118 torchvision==0.15.2+cu118 --extra-index-url https://download.pytorch.org/whl/cu118
 ```
 
 ## 2. Dataset

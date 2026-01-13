@@ -11,6 +11,7 @@
 
 import os
 import os.path as osp
+import time
 import torch
 from random import randint
 import sys
@@ -45,6 +46,14 @@ def training(
 
     # Set up dataset
     scene = Scene(dataset, shuffle=False)
+    # Runtime + memory logging (per run)
+    train_start_wall = time.time()
+    try:
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+    except Exception:
+        # CPU-only or older CUDA builds
+        pass
 
     # Set up some parameters
     scanner_cfg = scene.scanner_cfg
@@ -183,6 +192,20 @@ def training(
                     opt.hybrid_alpha_until_iter,
                     iteration,
                 )
+                # Two-phase schedule helper:
+                # If requested, allow opacity-driven densification only early, then fall back to
+                # positional-only ADC (gradient-based densification) later.
+                if (
+                    hasattr(opt, "opacity_densification_until_iter")
+                    and opt.opacity_densification_until_iter
+                    and opt.opacity_densification_until_iter > 0
+                    and iteration > opt.opacity_densification_until_iter
+                ):
+                    use_error_densification_now = False
+                    use_hybrid_densification_now = False
+                else:
+                    use_error_densification_now = opt.use_error_densification
+                    use_hybrid_densification_now = opt.use_hybrid_densification
                 density_min_now = opt.density_min_threshold
                 if (
                     opt.density_min_threshold_late is not None
@@ -204,12 +227,13 @@ def training(
                         bbox=bbox,
                         iteration=iteration,
                         prune_from_iter=opt.prune_from_iter,
-                        use_error_densification=opt.use_error_densification,
+                        use_error_densification=use_error_densification_now,
                         error_densify_threshold=err_thresh_now,
-                        use_hybrid_densification=opt.use_hybrid_densification,
+                        use_hybrid_densification=use_hybrid_densification_now,
                         hybrid_alpha=hybrid_alpha_now,
                         hybrid_error_threshold=err_thresh_now,
                         error_ema_decay=opt.error_ema_decay,
+                        prefer_error_densification=getattr(opt, "prefer_error_densification", False),
                         use_contribution_prune=opt.use_contribution_prune,
                         contribution_count_thresh=opt.contribution_count_thresh,
                         contribution_density_denom_thresh=opt.contribution_density_denom_thresh,
@@ -265,7 +289,30 @@ def training(
                 scene,
                 lambda x, y: render(x, y, pipe),
                 queryfunc,
+                train_start_wall,
             )
+
+    # Persist runtime + peak VRAM stats
+    runtime_s = time.time() - train_start_wall
+    max_alloc_mb, max_reserved_mb = None, None
+    try:
+        torch.cuda.synchronize()
+        max_alloc_mb = float(torch.cuda.max_memory_allocated() / (1024**2))
+        max_reserved_mb = float(torch.cuda.max_memory_reserved() / (1024**2))
+    except Exception:
+        pass
+    runtime_path = osp.join(scene.model_path, "runtime.yml")
+    with open(runtime_path, "w") as f:
+        yaml.dump(
+            {
+                "runtime_s": float(runtime_s),
+                "max_memory_allocated_mb": max_alloc_mb,
+                "max_memory_reserved_mb": max_reserved_mb,
+            },
+            f,
+            default_flow_style=False,
+            sort_keys=False,
+        )
 
 
 def training_report(
@@ -277,6 +324,7 @@ def training_report(
     scene: Scene,
     renderFunc,
     queryFunc,
+    train_start_wall: float,
 ):
     # Add training statistics
     if tb_writer:
@@ -406,6 +454,38 @@ def training_report(
         tqdm.write(
             f"[ITER {iteration}] Evaluating: psnr3d {psnr_3d:.3f}, ssim3d {ssim_3d:.3f}, psnr2d {psnr_2d:.3f}, ssim2d {ssim_2d:.3f}"
         )
+
+        # Wall-clock timing at iteration budgets (for main table reporting)
+        timing_path = osp.join(scene.model_path, "timing.yml")
+        timing_dict = {"milestones": {}}
+        # preserve prior milestones if file exists
+        try:
+            with open(timing_path, "r") as f:
+                prev = yaml.safe_load(f) or {}
+                if isinstance(prev, dict) and "milestones" in prev and isinstance(prev["milestones"], dict):
+                    timing_dict["milestones"] = prev["milestones"]
+        except FileNotFoundError:
+            pass
+        except Exception:
+            pass
+
+        wall_s = time.time() - train_start_wall
+        max_alloc_mb, max_reserved_mb = None, None
+        try:
+            torch.cuda.synchronize()
+            max_alloc_mb = float(torch.cuda.max_memory_allocated() / (1024**2))
+            max_reserved_mb = float(torch.cuda.max_memory_reserved() / (1024**2))
+        except Exception:
+            pass
+
+        timing_dict["milestones"][f"iter_{iteration:06d}"] = {
+            "wall_time_s": float(wall_s),
+            "wall_time_min": float(wall_s / 60.0),
+            "max_memory_allocated_mb": max_alloc_mb,
+            "max_memory_reserved_mb": max_reserved_mb,
+        }
+        with open(timing_path, "w") as f:
+            yaml.dump(timing_dict, f, default_flow_style=False, sort_keys=False)
 
         # Record other metrics
         if tb_writer:
